@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { LocalNotifications } from '@capacitor/local-notifications';
 import {
   Dumbbell,
   Droplets,
@@ -73,6 +74,7 @@ const DEFAULT_WORKOUT = [
 const DEFAULT_ALARMS = [
   {
     id: 'al-1',
+    notiId: 1001,
     label: 'Despertar Rotativo (Turno)',
     time: '06:30',
     enabled: true,
@@ -83,6 +85,7 @@ const DEFAULT_ALARMS = [
   },
   {
     id: 'al-2',
+    notiId: 1002,
     label: 'Treino & Pré-Treino',
     time: '17:30',
     enabled: true,
@@ -124,12 +127,38 @@ const AVATAR_GRADIENTS = [
   'from-violet-500 to-purple-700'
 ];
 
+const getNextOccurrence = (timeStr, activeDays) => {
+  if (!activeDays || activeDays.length === 0) return null;
+  const [hours, minutes] = timeStr.split(':').map(Number);
+  const now = new Date();
+
+  for (let offset = 0; offset <= 7; offset++) {
+    const candidate = new Date(now);
+    candidate.setDate(now.getDate() + offset);
+    candidate.setHours(hours, minutes, 0, 0);
+
+    if (candidate <= now) continue;
+    if (activeDays.includes(candidate.getDay())) {
+      return candidate;
+    }
+  }
+  return null;
+};
+
 export default function App() {
   const [state, setState] = useState(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY);
       if (saved) {
-        return { ...DEFAULT_STATE, ...JSON.parse(saved) };
+        const parsed = JSON.parse(saved);
+        return {
+          ...DEFAULT_STATE,
+          ...parsed,
+          alarms: (parsed.alarms || DEFAULT_ALARMS).map((a, idx) => ({
+            ...a,
+            notiId: a.notiId || 1000 + idx + 1
+          }))
+        };
       }
     } catch (e) {
       console.error('Erro ao carregar dados:', e);
@@ -219,6 +248,95 @@ export default function App() {
     }
     return () => stopAlarmAudio();
   }, [ringingAlarm, soundMuted]);
+
+  // Solicita permissão de notificações nativas e configura canal de alarme no Android
+  useEffect(() => {
+    const setupNativeNotifications = async () => {
+      try {
+        if (!window.Capacitor || !window.Capacitor.isNativePlatform?.()) return;
+
+        await LocalNotifications.createChannel({
+          id: 'apexpulse_alarms',
+          name: 'Alarmes ApexPulse',
+          description: 'Alertas sonoros e notificações dos alarmes rotativos',
+          importance: 5,
+          visibility: 1,
+          vibration: true
+        });
+
+        const perm = await LocalNotifications.checkPermissions();
+        if (perm.display !== 'granted') {
+          await LocalNotifications.requestPermissions();
+        }
+      } catch (e) {
+        console.error('Erro ao configurar notificações nativas:', e);
+      }
+    };
+
+    setupNativeNotifications();
+
+    const listenerPromise = LocalNotifications.addListener('localNotificationReceived', (notif) => {
+      const alarmId = notif.extra?.alarmId;
+      const found = state.alarms.find((a) => a.id === alarmId);
+      setSoundMuted(false);
+      setRingingAlarm(
+        found || {
+          id: alarmId || 'native',
+          label: notif.body || notif.title || 'Alarme',
+          time: notif.extra?.time || '',
+          xpReward: 50
+        }
+      );
+    });
+
+    return () => {
+      listenerPromise.then((l) => l.remove()).catch(() => {});
+    };
+  }, []);
+
+  // Sincroniza notificações locais agendadas no Android sempre que alarmes ou semana mudarem
+  useEffect(() => {
+    const syncNativeAlarms = async () => {
+      try {
+        if (!window.Capacitor || !window.Capacitor.isNativePlatform?.()) return;
+
+        const pending = await LocalNotifications.getPending();
+        if (pending.notifications && pending.notifications.length > 0) {
+          await LocalNotifications.cancel({ notifications: pending.notifications });
+        }
+
+        const toSchedule = [];
+        for (const al of state.alarms) {
+          if (!al.enabled) continue;
+          const activeDays = al.rotative
+            ? state.currentRotationWeek === 'A'
+              ? al.weekADays
+              : al.weekBDays
+            : al.weekADays;
+
+          const nextDate = getNextOccurrence(al.time, activeDays);
+          if (nextDate) {
+            toSchedule.push({
+              id: al.notiId || Math.floor(Math.random() * 100000),
+              title: `ApexPulse • ${al.time}`,
+              body: al.label,
+              schedule: { at: nextDate, allowWhileIdle: true },
+              channelId: 'apexpulse_alarms',
+              extra: { alarmId: al.id, time: al.time }
+            });
+          }
+        }
+
+        if (toSchedule.length > 0) {
+          await LocalNotifications.schedule({ notifications: toSchedule });
+        }
+      } catch (e) {
+        console.error('Erro ao agendar alarmes nativos:', e);
+      }
+    };
+
+    syncNativeAlarms();
+  }, [state.alarms, state.currentRotationWeek]);
 
   useEffect(() => {
     try {
@@ -467,6 +585,7 @@ export default function App() {
     if (!newAlarmLabel.trim()) return;
     const alarm = {
       id: `al-${Date.now()}`,
+      notiId: Math.floor(10000 + Math.random() * 80000),
       label: newAlarmLabel.trim(),
       time: newAlarmTime,
       enabled: true,
@@ -478,7 +597,7 @@ export default function App() {
     setState((prev) => ({ ...prev, alarms: [...prev.alarms, alarm] }));
     setNewAlarmLabel('');
     setShowAddAlarm(false);
-    triggerToast('Alarme rotativo criado');
+    triggerToast('Alarme rotativo criado e agendado');
   };
 
   const deleteAlarm = (id) => {
